@@ -5,11 +5,13 @@ use crate::backend::{
     ImportReport,
 };
 use crate::cli::parser::{BackendKind, Command, GlobalOptions, ParsedCli};
-use crate::efivarfs::{BackupManager, EfiVarStore, SysEfivarfsStore, DEFAULT_EFIVARS_DIR};
+use crate::efivarfs::{
+    write_regular_file_no_follow, BackupManager, EfiVarStore, SysEfivarfsStore, DEFAULT_EFIVARS_DIR,
+};
 use crate::error::{Result, SceError};
 use crate::hii::{
-    load_live_hiidb, parse_hii_package_list, scan_hii_packages, HiiDatabase, HiiQuestionKind,
-    DEFAULT_DEV_MEM,
+    find_hiidb_var, load_live_hiidb, parse_hii_package_list, scan_hii_packages, HiiDatabase,
+    HiiQuestionKind, DEFAULT_DEV_MEM,
 };
 use crate::nvram_script::{parse_nvram_script, serialize_nvram_script, NvramScript, SettingChange};
 use crate::tui::{run_tui, TuiConfig};
@@ -398,6 +400,36 @@ fn cmd_doctor(global: &GlobalOptions) -> Result<String> {
     );
     let _ = writeln!(out, "  variables     : {}", status.var_count);
 
+    match find_hiidb_var(&store) {
+        Ok(id) => {
+            let _ = writeln!(out, "  HiiDB var     : found ({})", id);
+        }
+        Err(_) => {
+            let _ = writeln!(
+                out,
+                "  HiiDB var     : not found (use --hii <hiidump.bin> for offline export)"
+            );
+        }
+    }
+
+    let dev_mem_status = match fs::File::open(DEFAULT_DEV_MEM) {
+        Ok(_) => "accessible".to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            "blocked (requires root or restricted by Kernel Lockdown / Secure Boot; use --hii <hiidump.bin>)"
+                .to_string()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "not present".to_string(),
+        Err(e) => format!("unavailable ({})", e),
+    };
+    let _ = writeln!(out, "  /dev/mem      : {}", dev_mem_status);
+
+    if let Ok(lockdown) = fs::read_to_string("/sys/kernel/security/lockdown") {
+        let trimmed = lockdown.trim();
+        if !trimmed.is_empty() {
+            let _ = writeln!(out, "  lockdown      : {}", trimmed);
+        }
+    }
+
     match ByobConfig::resolve(global.scelnx_bin.clone()) {
         Ok(cfg) => match cfg.validate_binary() {
             Ok(()) => {
@@ -581,12 +613,7 @@ fn cmd_export(
     let serialized = serialize_nvram_script(&script);
 
     if let Some(path) = out_file {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| SceError::io(parent, e))?;
-            }
-        }
-        fs::write(path, &serialized).map_err(|e| SceError::io(path, e))?;
+        write_regular_file_no_follow(path, serialized.as_bytes())?;
         Ok(format!(
             "Exported {} question(s) to {}\n",
             script.questions.len(),

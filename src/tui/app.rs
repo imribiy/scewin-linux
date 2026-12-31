@@ -1,7 +1,10 @@
 //! Minimal TUI state machine with only two options: Export NVRAM and Import NVRAM.
 
 use crate::backend::native::{apply_import, export_to_script, plan_import, ImportPlan};
-use crate::efivarfs::{unique_backup_dir, EfivarfsStatus, SysEfivarfsStore, DEFAULT_EFIVARS_DIR};
+use crate::efivarfs::{
+    unique_backup_dir, write_regular_file_no_follow, EfivarfsStatus, SysEfivarfsStore,
+    DEFAULT_EFIVARS_DIR,
+};
 use crate::error::{Result, SceError};
 use crate::hii::{
     load_live_hiidb, parse_hii_package_list, scan_hii_packages, HiiDatabase, DEFAULT_DEV_MEM,
@@ -304,12 +307,7 @@ impl TuiApp {
         let script = export_to_script(&store, &hii, var_filter.as_ref())?;
         let serialized = serialize_nvram_script(&script);
 
-        if let Some(parent) = script_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| SceError::io(parent, e))?;
-            }
-        }
-        fs::write(&script_path, &serialized).map_err(|e| SceError::io(&script_path, e))?;
+        write_regular_file_no_follow(&script_path, serialized.as_bytes())?;
         Ok((script_path, script.questions.len()))
     }
 

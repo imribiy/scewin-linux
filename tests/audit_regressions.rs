@@ -464,6 +464,42 @@ fn targeting_conflicts_hii_schema_crc_overlap_and_stale_plan_are_rejected() {
 
     let dir = TempDir::new("stale_plan");
     assert!(apply_import(&store, &plan, Some(&dir.path.join("bak")), false).is_err());
+
+    // 6. Tampered Offset with --hii supplied MUST NOT silently bypass HII schema validation
+    let tampered_offset = parse_nvram_script(&format!(
+        "Setup Question = Power Limit\nVarStore = {}\nToken = 2\nOffset = 0A\nWidth = 01\nValue = <FF>\n",
+        setup_id
+    ))
+    .unwrap();
+    let err = plan_import(&store, &tampered_offset, None, Some(&hii)).unwrap_err();
+    assert!(
+        matches!(err, SceError::ScriptValidation { ref message, .. } if message.contains("Layout mismatch")),
+        "expected Layout mismatch ScriptValidation error, got {:?}",
+        err
+    );
+
+    // 7. Unknown question with --hii supplied MUST be rejected
+    let unknown_q = parse_nvram_script(&format!(
+        "Setup Question = Bogus Unlisted Setting\nVarStore = {}\nOffset = 0A\nWidth = 01\nValue = <01>\n",
+        setup_id
+    ))
+    .unwrap();
+    assert!(matches!(
+        plan_import(&store, &unknown_q, None, Some(&hii)),
+        Err(SceError::ScriptValidation { .. })
+    ));
+
+    // 8. write_regular_file_no_follow refuses to overwrite a symlink target
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let victim = dir.path.join("victim.txt");
+        fs::write(&victim, "KEEP").unwrap();
+        let link = dir.path.join("nvram_link.txt");
+        symlink(&victim, &link).unwrap();
+        assert!(scewin_linux::efivarfs::write_regular_file_no_follow(&link, b"OVERWRITE").is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP");
+    }
 }
 
 struct FailOnNthWriteStore {

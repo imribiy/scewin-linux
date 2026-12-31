@@ -31,11 +31,15 @@ install -m 0755 "$REPO_ROOT/run-scewin.sh" "$STAGE_DIR/run-scewin.sh"
 # Adjust staged launcher to invoke the sibling binary directly
 sed -i 's|BIN="$SCRIPT_DIR/target/release/scewin-linux"|BIN="$SCRIPT_DIR/scewin-linux"|' "$STAGE_DIR/run-scewin.sh"
 install -m 0644 "$REPO_ROOT/SCEWIN-Linux.desktop" "$STAGE_DIR/SCEWIN-Linux.desktop"
+install -m 0644 "$REPO_ROOT/LICENSE-MIT" "$STAGE_DIR/LICENSE-MIT"
+install -m 0644 "$REPO_ROOT/LICENSE-APACHE" "$STAGE_DIR/LICENSE-APACHE"
 
 tar -czf "$ARCHIVE" -C "$TMP_STAGE" \
     scewin-app/scewin-linux \
     scewin-app/run-scewin.sh \
-    scewin-app/SCEWIN-Linux.desktop
+    scewin-app/SCEWIN-Linux.desktop \
+    scewin-app/LICENSE-MIT \
+    scewin-app/LICENSE-APACHE
 
 (cd "$OUT_DIR" && sha256sum "$(basename "$ARCHIVE")" > "$(basename "$ARCHIVE").sha256")
 

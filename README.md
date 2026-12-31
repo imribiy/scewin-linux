@@ -8,7 +8,7 @@ A **clean-room, native Linux** implementation of the UEFI/BIOS NVRAM setup workf
 
 ## How to Use (Beginner Guide)
 
-1. **Download the latest release** from [Releases](https://github.com/imribiy/scewin-linux/releases/latest) (`scewin-linux-v0.2.0-linux-x86_64.tar.gz`).
+1. **Download the latest release** from [Releases](https://github.com/imribiy/scewin-linux/releases/latest) (`scewin-linux-vX.Y.Z-linux-x86_64.tar.gz`).
    - The `scewin-linux` binary is statically linked against musl with zero external Rust or shared-library runtime dependencies. The optional desktop launcher (`run-scewin.sh` / `SCEWIN-Linux.desktop`) uses Bash, a terminal emulator, and optionally `sudo`.
 2. **Extract the archive** and open the `scewin-app/` folder.
 3. **Double-click `SCEWIN-Linux.desktop`** (or run `./run-scewin.sh` in a terminal; pass `--readonly` to force read-only mode).
@@ -27,6 +27,8 @@ A **clean-room, native Linux** implementation of the UEFI/BIOS NVRAM setup workf
 7. **Import your changes**: save `nvram.txt`, click **`[ Import NVRAM ]`**, review the preview, select **`[ Confirm Import ]`** (Cancel is selected by default), and press `Enter`.
    - A SHA-256 verified backup is automatically saved to a unique directory under `scewin-backups/` before anything is written.
 8. **Reboot** (full shutdown / cold boot) for your BIOS changes to take effect.
+
+> **Firmware Safety Warning:** Modifying UEFI NVRAM settings directly can leave a motherboard unbootable if an incompatible or invalid hardware setting is applied. Always keep your `scewin-backups/` directory safe. To undo changes while booted, run `sudo ./scewin-linux restore --from <backup-dir> --apply`; if your system fails to POST after a change, clear CMOS using your motherboard's jumper/button or BIOS flashback procedure.
 
 > **Offline HII Dump Workflow (Recommended with Secure Boot / Kernel Lockdown):** Live auto-export reads the firmware's `HiiDB` table via `/dev/mem`, which kernels with Secure Boot / Kernel Lockdown restrict. Instead of weakening Secure Boot, extract your firmware's HII database offline (e.g. from your motherboard vendor's BIOS capsule/ROM image using UEFI extraction tools) and pass `--hii hiidump.bin` or place `hiidump.bin` inside the `scewin-app/` folder.
 

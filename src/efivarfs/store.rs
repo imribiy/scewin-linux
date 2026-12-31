@@ -370,6 +370,12 @@ fn current_euid() -> Option<u32> {
 
 #[cfg(unix)]
 fn check_dir_writable(path: &Path, euid: Option<u32>) -> bool {
+    // Check whether the underlying mount is read-only (e.g. `ro` efivarfs or `efi_read_only`).
+    #[cfg(target_os = "linux")]
+    if is_mount_readonly(path) {
+        return false;
+    }
+
     if euid == Some(0) {
         return true;
     }
@@ -387,6 +393,39 @@ fn check_dir_writable(path: &Path, euid: Option<u32>) -> bool {
     };
     // SAFETY: `cpath` is a valid NUL-terminated path string.
     unsafe { access(cpath.as_ptr(), W_OK) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn is_mount_readonly(path: &Path) -> bool {
+    // Inspect `/proc/self/mountinfo` for the longest matching mount point prefix to see if
+    // the mount options contain `ro` (works cleanly across both glibc and musl without struct ABI drift).
+    let Ok(canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let canon_str = canon.to_string_lossy();
+    let mut best_len = 0usize;
+    let mut best_ro = false;
+
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 6 {
+            continue;
+        }
+        let mount_point = fields[4];
+        let mount_opts = fields[5];
+        let matches = mount_point == "/"
+            || canon_str == mount_point
+            || canon_str.starts_with(&format!("{}/", mount_point));
+        if matches && mount_point.len() >= best_len {
+            best_len = mount_point.len();
+            best_ro = mount_opts.split(',').any(|opt| opt == "ro");
+        }
+    }
+
+    best_ro
 }
 
 #[cfg(not(unix))]

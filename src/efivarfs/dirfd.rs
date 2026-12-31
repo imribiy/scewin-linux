@@ -218,3 +218,41 @@ pub mod sys {
         open_file_read_at(dir_fd.as_raw_fd(), name, &display_path).is_ok()
     }
 }
+
+/// Write `data` to `path` without following a trailing symlink.
+/// Creates parent directories if needed and overwrites an existing regular file in place.
+pub fn write_regular_file_no_follow(path: &Path, data: &[u8]) -> Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        SceError::InvalidVariableId(format!("Invalid output path '{}'", path.display()))
+    })?;
+    validate_single_component(file_name)?;
+    std::fs::create_dir_all(parent).map_err(|e| SceError::io(parent, e))?;
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let dir_fd = sys::open_dir_fd(parent)?;
+        let file = sys::open_file_write_at(dir_fd.as_raw_fd(), file_name, path, true, false)?;
+        sys::write_single_complete(&file, data, path)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(SceError::io(
+                    path,
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Refusing to write through symlink",
+                    ),
+                ));
+            }
+        }
+        std::fs::write(path, data).map_err(|e| SceError::io(path, e))
+    }
+}

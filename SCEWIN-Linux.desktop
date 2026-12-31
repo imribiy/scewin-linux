@@ -7,5 +7,5 @@ Comment=Export and import UEFI/BIOS NVRAM settings
 Exec=sh -c "exec \"\$(dirname \"\$1\")/run-scewin.sh\"" _ %k
 Icon=utilities-terminal
 Terminal=true
-Categories=System;Settings;HardwareSettings;
+Categories=Settings;HardwareSettings;
 StartupNotify=false

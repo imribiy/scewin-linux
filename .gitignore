@@ -5,8 +5,9 @@
 *.tar.gz
 *.sha256
 
-# Proprietary / copyrighted AMI binaries (case-insensitive patterns; NEVER commit these)
-*[Ss][Cc][Ee][Ww][Ii][Nn]*
+# Proprietary / copyrighted AMI binaries (case-insensitive; NEVER commit these)
+*[Ss][Cc][Ee][Ww][Ii][Nn]_[0-9]*
+*[Ss][Cc][Ee][Ww][Ii][Nn].[Ee][Xx][Ee]
 *[Ss][Cc][Ee][Ll][Nn][Xx]*
 *[Aa][Mm][Ii][Ss][Cc][Ee]*
 *[Aa][Mm][Ii][Ff][Ll][Dd][Rr][Vv]*
@@ -15,9 +16,6 @@
 *.dll
 *.sys
 *.ko
-
-# Explicitly allow our clean-room desktop launcher
-!SCEWIN-Linux.desktop
 
 # User BIOS dumps, HII dumps, and NVRAM backups (machine-specific / sensitive)
 *.rom

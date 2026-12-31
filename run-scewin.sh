@@ -27,7 +27,7 @@ if [ "$CHECK_ONLY" -eq 0 ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
     elif command -v gnome-terminal >/dev/null 2>&1; then
         exec gnome-terminal --working-directory="$SCRIPT_DIR" -- "$0" "$@"
     elif command -v xfce4-terminal >/dev/null 2>&1; then
-        exec xfce4-terminal --working-directory="$SCRIPT_DIR" -e "$0 $*"
+        exec xfce4-terminal --working-directory="$SCRIPT_DIR" -x "$0" "$@"
     elif command -v xterm >/dev/null 2>&1; then
         exec xterm -e "$0" "$@"
     else
@@ -76,6 +76,14 @@ else
     echo ""
     if sudo -v 2>/dev/null; then
         sudo "$BIN" "${TUI_ARGS[@]}" || STATUS=$?
+        # Reclaim ownership of user-edited script and backup folder created under sudo
+        OWNER="$(id -u):$(id -g)"
+        if [ -f "$SCRIPT_DIR/nvram.txt" ] && [ ! -L "$SCRIPT_DIR/nvram.txt" ]; then
+            sudo chown -h "$OWNER" "$SCRIPT_DIR/nvram.txt" 2>/dev/null || true
+        fi
+        if [ -d "$SCRIPT_DIR/scewin-backups" ] && [ ! -L "$SCRIPT_DIR/scewin-backups" ]; then
+            sudo chown -hR "$OWNER" "$SCRIPT_DIR/scewin-backups" 2>/dev/null || true
+        fi
     else
         echo ""
         echo "Continuing in Read-Only mode (Inspect & Export enabled; Import/Write disabled)..."

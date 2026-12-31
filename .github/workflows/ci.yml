@@ -15,15 +15,22 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: x86_64-unknown-linux-musl
-      - name: Install desktop-file-utils
+      - name: Install desktop-file-utils and musl-tools
         run: sudo apt-get update && sudo apt-get install -y desktop-file-utils musl-tools
       - name: Check formatting
         run: cargo fmt --check
       - name: Clippy lints
         run: cargo clippy --all-targets -- -D warnings
-      - name: Run test suite
+      - name: Run test suite (glibc)
         run: cargo test
+      - name: Run test suite (musl)
+        run: cargo test --target x86_64-unknown-linux-musl
       - name: Validate desktop launcher
         run: desktop-file-validate SCEWIN-Linux.desktop
       - name: Build static musl release archive
         run: bash scripts/build-release.sh
+      - name: Smoke-test static musl binary
+        run: |
+          mkdir -p /tmp/empty-efivars
+          ./target/x86_64-unknown-linux-musl/release/scewin-linux --version
+          ./target/x86_64-unknown-linux-musl/release/scewin-linux doctor --efivars-dir /tmp/empty-efivars

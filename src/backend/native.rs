@@ -168,16 +168,14 @@ pub fn plan_import(
             .get(&var_id)
             .ok_or_else(|| SceError::VariableNotFound(var_id.to_string()))?;
 
-        // Match against HII schema when provided and validate encoding, bounds, options, and storage.
+        // Match against HII schema when provided; never silently bypass validation.
         let mut effective_q = q.clone();
         let matched_hii = if let Some(hii_db) = hii {
             let hq = match_hii_question_for_script(q, &var_id, hii_db)?;
-            if let Some(hq) = hq {
-                if matches!(hq.kind, HiiQuestionKind::String { .. }) {
-                    effective_q.text_encoding = Some(StringEncoding::Utf16Le);
-                }
+            if matches!(hq.kind, HiiQuestionKind::String { .. }) {
+                effective_q.text_encoding = Some(StringEncoding::Utf16Le);
             }
-            hq
+            Some(hq)
         } else {
             None
         };
@@ -487,13 +485,11 @@ fn resolve_setting_target(
             let var_id = resolve_script_question_varstore(sq, nv_script, var_override, hii)?;
             let mut sq_owned = sq.clone();
             let hq_matched = if let Some(hii_db) = hii {
-                let hq = match_hii_question_for_script(sq, &var_id, hii_db)?.cloned();
-                if let Some(ref hq_ref) = hq {
-                    if matches!(hq_ref.kind, HiiQuestionKind::String { .. }) {
-                        sq_owned.text_encoding = Some(StringEncoding::Utf16Le);
-                    }
+                let hq = match_hii_question_for_script(sq, &var_id, hii_db)?.clone();
+                if matches!(hq.kind, HiiQuestionKind::String { .. }) {
+                    sq_owned.text_encoding = Some(StringEncoding::Utf16Le);
                 }
-                hq
+                Some(hq)
             } else {
                 None
             };
@@ -740,13 +736,17 @@ fn resolve_script_question_varstore(
     )))
 }
 
-/// Find the unique HII question corresponding to `q` on `var_id` (if present in `hii`).
+/// Find the unique HII question corresponding to `q` on `var_id` in `hii`.
+///
+/// When `--hii` is supplied, every script question MUST match a unique HII question;
+/// mismatched offsets, widths, tokens, or unknown questions are rejected with a
+/// `ScriptValidation` error rather than silently bypassing HII schema validation.
 fn match_hii_question_for_script<'a>(
     q: &ScriptQuestion,
     var_id: &EfiVariableId,
     hii: &'a HiiDatabase,
-) -> Result<Option<&'a HiiQuestion>> {
-    let candidates: Vec<&HiiQuestion> = hii
+) -> Result<&'a HiiQuestion> {
+    let exact: Vec<&HiiQuestion> = hii
         .questions
         .iter()
         .filter(|hq| {
@@ -761,17 +761,56 @@ fn match_hii_question_for_script<'a>(
         })
         .collect();
 
-    match candidates.len() {
-        0 => Ok(None),
-        1 => Ok(Some(candidates[0])),
-        n => Err(SceError::ScriptValidation {
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    if exact.len() > 1 {
+        return Err(SceError::ScriptValidation {
             question: q.setup_question.clone(),
             message: format!(
                 "Ambiguous HII schema match ({} questions) for '{}' at {}+0x{:X}",
-                n, q.setup_question, var_id, q.offset
+                exact.len(),
+                q.setup_question,
+                var_id,
+                q.offset
             ),
-        }),
+        });
     }
+
+    // Check whether a question with the same identity exists in HII with a different layout
+    // so we can report an actionable layout mismatch error.
+    let identity_matches: Vec<&HiiQuestion> = hii
+        .questions
+        .iter()
+        .filter(|hq| {
+            let vs_ok = hq.varstore.as_ref().is_some_and(|vs| vs == var_id);
+            let token_ok = q.token.is_none_or(|tok| u32::from(hq.question_id) == tok);
+            let prompt_ok = hq
+                .prompt
+                .trim()
+                .eq_ignore_ascii_case(q.setup_question.trim());
+            vs_ok && token_ok && prompt_ok
+        })
+        .collect();
+
+    if identity_matches.len() == 1 {
+        let hq = identity_matches[0];
+        return Err(SceError::ScriptValidation {
+            question: q.setup_question.clone(),
+            message: format!(
+                "Layout mismatch with HII: script has offset=0x{:X} width={}, HII has offset=0x{:X} width={}",
+                q.offset, q.width, hq.offset, hq.width
+            ),
+        });
+    }
+
+    Err(SceError::ScriptValidation {
+        question: q.setup_question.clone(),
+        message: format!(
+            "Question '{}' (var={}, offset=0x{:X}, width={}) was not found in the supplied HII database; refusing to bypass HII schema validation",
+            q.setup_question, var_id, q.offset, q.width
+        ),
+    })
 }
 
 /// Validate a script question's target value and storage against its HII schema definition.
