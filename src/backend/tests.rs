@@ -189,9 +189,8 @@ fn end_to_end_export_modify_plan_dry_run_apply_backup_and_restore() {
         .set_value_from_str("0x00")
         .unwrap();
 
-    // 3. Plan import (only changed settings should appear; note Asset Tag re-encoded as ASCII
-    // differs from UTF-16LE bytes, so let's keep focus on our 3 edits by removing Asset Tag or checking >= 3)
-    edited.questions.retain(|q| q.setup_question != "Asset Tag");
+    // 3. Plan import: Asset Tag (UTF-16LE "LAB1") is unchanged and MUST produce zero diff,
+    // so only our 3 edited settings should appear in the plan.
     let plan = plan_import(&store, &edited, None, Some(&hii)).unwrap();
     assert_eq!(plan.changes.len(), 3);
     assert_eq!(plan.patches_by_var.len(), 2);
@@ -343,7 +342,8 @@ fn get_and_set_setting_via_hii_and_script() {
     let via_map = get_setting(&store, "C1E_ENABLE", None, Some(&script), None).unwrap();
     assert_eq!(via_map.display_value, "[01]Enabled");
 
-    let set_via_script = set_setting(
+    // Non-dry-run set_setting without a backup directory MUST be rejected
+    let no_backup_err = set_setting(
         &store,
         "C1E_ENABLE",
         "Disabled",
@@ -353,11 +353,27 @@ fn get_and_set_setting_via_hii_and_script() {
         None,
         false,
     )
+    .unwrap_err();
+    assert!(matches!(no_backup_err, SceError::BackupError(_)));
+    assert_eq!(store.read_var(&setup_id).unwrap().data[0x04], 0x01);
+
+    let backup_dir2 = unique_temp_dir("set_setting_script_backup");
+    let set_via_script = set_setting(
+        &store,
+        "C1E_ENABLE",
+        "Disabled",
+        None,
+        Some(&script),
+        None,
+        Some(&backup_dir2),
+        false,
+    )
     .unwrap();
     assert_eq!(set_via_script.applied_changes.len(), 1);
     assert_eq!(store.read_var(&setup_id).unwrap().data[0x04], 0x00);
 
     let _ = fs::remove_dir_all(&backup_dir);
+    let _ = fs::remove_dir_all(&backup_dir2);
 }
 
 #[test]

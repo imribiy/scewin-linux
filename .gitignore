@@ -2,17 +2,22 @@
 /target/
 **/*.rs.bk
 *.pdb
+*.tar.gz
+*.sha256
 
-# Proprietary / copyrighted AMI binaries (NEVER commit these)
-*SCEWIN*
-*SCELNX*
-*AMISCE*
-*amifldrv*
-*amiscedrv*
+# Proprietary / copyrighted AMI binaries (case-insensitive patterns; NEVER commit these)
+*[Ss][Cc][Ee][Ww][Ii][Nn]*
+*[Ss][Cc][Ee][Ll][Nn][Xx]*
+*[Aa][Mm][Ii][Ss][Cc][Ee]*
+*[Aa][Mm][Ii][Ff][Ll][Dd][Rr][Vv]*
+*[Aa][Mm][Ii][Ss][Cc][Ee][Dd][Rr][Vv]*
 *.exe
 *.dll
 *.sys
 *.ko
+
+# Explicitly allow our clean-room desktop launcher
+!SCEWIN-Linux.desktop
 
 # User BIOS dumps, HII dumps, and NVRAM backups (machine-specific / sensitive)
 *.rom

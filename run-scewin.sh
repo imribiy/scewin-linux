@@ -54,6 +54,9 @@ TUI_ARGS=(tui --script "$SCRIPT_DIR/nvram.txt")
 if [ -f "$SCRIPT_DIR/hiidump.bin" ]; then
     TUI_ARGS+=(--hii "$SCRIPT_DIR/hiidump.bin")
 fi
+if [ "$READONLY" -eq 1 ]; then
+    TUI_ARGS+=(--readonly)
+fi
 if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
     TUI_ARGS+=("${EXTRA_ARGS[@]}")
 fi
@@ -77,7 +80,7 @@ else
         echo ""
         echo "Continuing in Read-Only mode (Inspect & Export enabled; Import/Write disabled)..."
         sleep 1
-        "$BIN" "${TUI_ARGS[@]}" || STATUS=$?
+        "$BIN" "${TUI_ARGS[@]}" --readonly || STATUS=$?
     fi
 fi
 

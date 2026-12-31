@@ -1,14 +1,14 @@
 //! Minimal TUI state machine with only two options: Export NVRAM and Import NVRAM.
 
 use crate::backend::native::{apply_import, export_to_script, plan_import, ImportPlan};
-use crate::efivarfs::{EfivarfsStatus, SysEfivarfsStore, DEFAULT_EFIVARS_DIR};
+use crate::efivarfs::{unique_backup_dir, EfivarfsStatus, SysEfivarfsStore, DEFAULT_EFIVARS_DIR};
 use crate::error::{Result, SceError};
 use crate::hii::{
     load_live_hiidb, parse_hii_package_list, scan_hii_packages, HiiDatabase, DEFAULT_DEV_MEM,
 };
 use crate::nvram_script::{parse_nvram_script, serialize_nvram_script};
 use crate::tui::terminal::InputEvent;
-use crate::types::EfiVariableId;
+use crate::types::{EfiVariableId, WritePolicy};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -22,6 +22,7 @@ pub struct TuiConfig {
     pub var_override: String,
     pub backup_dir: String,
     pub lang: String,
+    pub write_policy: WritePolicy,
 }
 
 impl Default for TuiConfig {
@@ -31,8 +32,9 @@ impl Default for TuiConfig {
             hii_path: String::new(),
             script_path: "nvram.txt".to_string(),
             var_override: String::new(),
-            backup_dir: "./scewin-backups/tui-latest".to_string(),
+            backup_dir: "./scewin-backups".to_string(),
             lang: "en-US".to_string(),
+            write_policy: WritePolicy::Apply,
         }
     }
 }
@@ -94,6 +96,7 @@ pub struct TuiApp {
     pub status_kind: StatusKind,
     pub status_lines: Vec<String>,
     pub pending_import: Option<PendingImport>,
+    pub last_backup_dir: Option<PathBuf>,
     pub should_quit: bool,
     pub last_hit_map: LayoutHitMap,
 }
@@ -103,14 +106,20 @@ impl TuiApp {
         let store = SysEfivarfsStore::new(&config.efivars_dir);
         let status = store.doctor_check();
         let script_name = config.script_path.clone();
+        let mode_note = match config.write_policy {
+            WritePolicy::ReadOnly => " [READ-ONLY]",
+            WritePolicy::DryRun => " [DRY-RUN]",
+            WritePolicy::Apply => "",
+        };
 
         Self {
             config,
             selected: ButtonId::Export,
             status,
             status_kind: StatusKind::Info,
-            status_lines: vec![format!("Ready (script: {})", script_name)],
+            status_lines: vec![format!("Ready (script: {}){}", script_name, mode_note)],
             pending_import: None,
+            last_backup_dir: None,
             should_quit: false,
             last_hit_map: LayoutHitMap::default(),
         }
@@ -358,26 +367,49 @@ impl TuiApp {
             return;
         }
 
-        let backup_dir = PathBuf::from(self.config.backup_dir.trim());
+        // Enforce read-only / dry-run policy: preview changes but never enter write confirmation.
+        if !self.config.write_policy.allows_writes() {
+            let tag = match self.config.write_policy {
+                WritePolicy::ReadOnly => "[READ-ONLY]",
+                WritePolicy::DryRun => "[DRY-RUN]",
+                WritePolicy::Apply => "",
+            };
+            let mut lines = vec![format!(
+                "{} {} pending change(s) across {} UEFI variable(s) (writes disabled):",
+                tag,
+                plan.changes.len(),
+                plan.patches_by_var.len()
+            )];
+            for ch in &plan.changes {
+                lines.push(format!(
+                    "  * {}: {} -> {}",
+                    ch.question, ch.old_display, ch.new_display
+                ));
+            }
+            self.set_status(StatusKind::Info, lines);
+            self.pending_import = None;
+            return;
+        }
+
+        let backup_base = PathBuf::from(self.config.backup_dir.trim());
+        let backup_dir = unique_backup_dir(&backup_base, "tui");
         let mut lines = vec![format!(
             "Apply {} change(s) to {} UEFI variable(s)? (backup -> {})",
             plan.changes.len(),
             plan.patches_by_var.len(),
             backup_dir.display()
         )];
-        for ch in plan.changes.iter().take(6) {
+        for ch in &plan.changes {
             lines.push(format!(
-                "  • {}: {} -> {}",
+                "  * {}: {} -> {}",
                 ch.question, ch.old_display, ch.new_display
             ));
-        }
-        if plan.changes.len() > 6 {
-            lines.push(format!("  … and {} more", plan.changes.len() - 6));
         }
 
         self.set_status(StatusKind::Warn, lines);
         self.pending_import = Some(PendingImport { plan, backup_dir });
-        self.selected = ButtonId::ConfirmImport;
+        // Default selection MUST be CancelImport for safety.
+        self.selected = ButtonId::CancelImport;
     }
 
     fn confirm_import(&mut self) {
@@ -385,6 +417,16 @@ impl TuiApp {
             return;
         };
         self.selected = ButtonId::Import;
+
+        // Defense-in-depth: never write if write policy forbids writes.
+        if !self.config.write_policy.allows_writes() {
+            self.set_status(
+                StatusKind::Warn,
+                vec!["Write blocked: TUI is running in read-only/dry-run mode.".to_string()],
+            );
+            return;
+        }
+
         let store = SysEfivarfsStore::new(&self.config.efivars_dir);
 
         match apply_import(&store, &pending.plan, Some(&pending.backup_dir), false) {
@@ -396,6 +438,7 @@ impl TuiApp {
                 )];
                 if let Some(dir) = report.backup_dir {
                     lines.push(format!("Backup saved to: {}", dir.display()));
+                    self.last_backup_dir = Some(dir);
                 }
                 self.status = store.doctor_check();
                 self.set_status(StatusKind::Success, lines);

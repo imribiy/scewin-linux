@@ -2,6 +2,7 @@
 //! `/ms`, `/qv`, `/lang`, `/n`, `/b`) and modern Linux subcommands.
 
 use crate::error::{Result, SceError};
+use crate::types::WritePolicy;
 use std::path::PathBuf;
 
 /// Execution backend selected via `--backend`.
@@ -31,6 +32,7 @@ pub struct GlobalOptions {
     pub efivars_dir: Option<PathBuf>,
     pub backend: BackendKind,
     pub scelnx_bin: Option<PathBuf>,
+    pub readonly_flag: bool,
     pub dry_run_flag: bool,
     pub apply_flag: bool,
     pub backup_dir: Option<PathBuf>,
@@ -39,16 +41,41 @@ pub struct GlobalOptions {
 }
 
 impl GlobalOptions {
+    /// Effective [`WritePolicy`] for mutating CLI operations (`import`, `set`, `restore`, `/i`).
+    ///
+    /// `--readonly` and `--dry-run` always dominate over `--apply`.
+    pub fn write_policy(&self) -> WritePolicy {
+        if self.readonly_flag {
+            WritePolicy::ReadOnly
+        } else if self.dry_run_flag {
+            WritePolicy::DryRun
+        } else if self.apply_flag {
+            WritePolicy::Apply
+        } else {
+            WritePolicy::DryRun
+        }
+    }
+
+    /// Effective [`WritePolicy`] for the interactive TUI.
+    ///
+    /// `--readonly` and `--dry-run` always disable writes in the TUI. When neither is
+    /// specified, the TUI allows interactive confirmed writes (or `--apply`).
+    pub fn tui_write_policy(&self) -> WritePolicy {
+        if self.readonly_flag {
+            WritePolicy::ReadOnly
+        } else if self.dry_run_flag {
+            WritePolicy::DryRun
+        } else {
+            WritePolicy::Apply
+        }
+    }
+
     /// Effective dry-run setting for mutating operations (`import`, `set`, `restore`, `/i`).
     ///
     /// Mutating operations default to `dry_run = true` unless `--apply` is explicitly passed,
-    /// and `--dry-run` always forces `dry_run = true`.
+    /// and `--readonly` / `--dry-run` always force `dry_run = true`.
     pub fn mutating_dry_run(&self) -> bool {
-        if self.dry_run_flag {
-            true
-        } else {
-            !self.apply_flag
-        }
+        !self.write_policy().allows_writes()
     }
 
     /// Preferred HII language tag (defaults to `"en-US"`).
@@ -211,6 +238,10 @@ where
             };
 
             match flag {
+                "--readonly" => {
+                    ensure_no_inline_val(flag, &inline_val)?;
+                    global.readonly_flag = true;
+                }
                 "--dry-run" => {
                     ensure_no_inline_val(flag, &inline_val)?;
                     global.dry_run_flag = true;

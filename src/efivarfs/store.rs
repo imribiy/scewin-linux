@@ -1,12 +1,13 @@
 //! UEFI variable storage trait, Linux `efivarfs` implementation, and in-memory mock store.
 
+use crate::efivarfs::dirfd;
 use crate::efivarfs::immutable::ImmutableGuard;
 use crate::error::{Result, SceError};
 use crate::types::{EfiVariable, EfiVariableId};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Mutex;
@@ -145,11 +146,35 @@ impl EfiVarStore for SysEfivarfsStore {
     }
 
     fn var_exists(&self, id: &EfiVariableId) -> bool {
-        self.var_path(id).is_file()
+        if id.validate().is_err() {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            dirfd::sys::is_regular_file_no_follow(&self.root, &id.filename())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fs::symlink_metadata(self.var_path(id))
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        }
     }
 
     fn read_var(&self, id: &EfiVariableId) -> Result<EfiVariable> {
-        let path = self.var_path(id);
+        id.validate()?;
+        let filename = id.filename();
+        let path = self.root.join(&filename);
+
+        #[cfg(target_os = "linux")]
+        let raw = dirfd::sys::read_all_no_follow(&self.root, &filename).map_err(|e| match e {
+            SceError::Io { ref source, .. } if source.kind() == io::ErrorKind::NotFound => {
+                SceError::VariableNotFound(id.to_string())
+            }
+            other => other,
+        })?;
+
+        #[cfg(not(target_os = "linux"))]
         let raw = fs::read(&path).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 SceError::VariableNotFound(id.to_string())
@@ -183,7 +208,9 @@ impl EfiVarStore for SysEfivarfsStore {
     }
 
     fn write_var(&self, var: &EfiVariable) -> Result<()> {
-        let path = self.var_path(&var.id);
+        var.id.validate()?;
+        let filename = var.id.filename();
+        let path = self.root.join(&filename);
 
         // Assemble `[4-byte LE attributes][payload]` so the kernel receives
         // the entire variable in a single write call.
@@ -191,17 +218,63 @@ impl EfiVarStore for SysEfivarfsStore {
         buf.extend_from_slice(&var.attributes.to_le_bytes());
         buf.extend_from_slice(&var.data);
 
-        // Clear FS_IMMUTABLE_FL if present; restored automatically on drop.
-        let _guard = ImmutableGuard::clear_if_immutable(&path)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::fd::AsRawFd;
 
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|e| SceError::io(&path, e))?;
+            let dir_fd = dirfd::sys::open_dir_fd(&self.root)?;
+            let cname = CString::new(filename.as_str()).map_err(|_| {
+                SceError::InvalidVariableId(format!("Variable name contains NUL: '{}'", var.id))
+            })?;
 
-        file.write_all(&buf).map_err(|e| SceError::io(&path, e))?;
+            // Clear FS_IMMUTABLE_FL via dirfd without following symlinks.
+            let guard = ImmutableGuard::clear_if_immutable_at(dir_fd.as_raw_fd(), &cname, &path)?;
+
+            let file =
+                dirfd::sys::open_file_write_at(dir_fd.as_raw_fd(), &filename, &path, true, false)?;
+            let write_res = dirfd::sys::write_single_complete(&file, &buf, &path);
+            drop(file);
+
+            // Always explicitly restore immutable flag and surface restoration errors.
+            let restore_res = guard.restore();
+            write_res?;
+            restore_res?;
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::fs::OpenOptions;
+            use std::io::Write;
+            let guard = ImmutableGuard::clear_if_immutable(&path)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .map_err(|e| SceError::io(&path, e))?;
+            let write_res = file.write_all(&buf).map_err(|e| SceError::io(&path, e));
+            drop(file);
+            let restore_res = guard.restore();
+            write_res?;
+            restore_res?;
+        }
+
+        // Read-back verification: ensure stored attributes and payload match what was written.
+        let verified = self.read_var(&var.id)?;
+        if verified.attributes != var.attributes || verified.data != var.data {
+            return Err(SceError::io(
+                &path,
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Read-back verification failed for '{}': stored bytes do not match written payload",
+                        var.id
+                    ),
+                ),
+            ));
+        }
+
         Ok(())
     }
 }

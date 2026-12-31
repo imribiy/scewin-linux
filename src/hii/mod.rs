@@ -28,6 +28,7 @@ pub const HII_PACKAGE_LIST_HEADER_LEN: usize = 20;
 /// Aggregated HII database extracted from one or more HII package lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HiiDatabase {
+    pub crc32: Option<u32>,
     pub varstores: Vec<HiiVarStore>,
     pub formsets: Vec<HiiFormSet>,
     pub questions: Vec<HiiQuestion>,
@@ -128,10 +129,29 @@ pub struct HiiQuestion {
     pub form_title: String,
     pub varstore_id: u16,
     pub varstore: Option<EfiVariableId>,
+    pub varstore_is_efi: bool,
+    pub varstore_size: Option<usize>,
+    pub varstore_attributes: Option<u32>,
     pub offset: usize,
     pub width: usize,
     pub default_value: Option<u64>,
     pub kind: HiiQuestionKind,
+}
+
+/// Clean-room IEEE 802.3 CRC-32 checksum over raw HII binary bytes.
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
 }
 
 /// Decode a 4-byte `EFI_HII_PACKAGE_HEADER` into `(pkg_type, pkg_length)`.
@@ -148,7 +168,9 @@ fn decode_package_header(data: &[u8], offset: usize) -> Result<(u8, usize)> {
 
 /// Parse a single UEFI `EFI_HII_PACKAGE_LIST` binary starting at offset 0 of `data`.
 pub fn parse_hii_package_list(data: &[u8], preferred_lang: &str) -> Result<HiiDatabase> {
-    parse_hii_package_list_at(data, 0, preferred_lang)
+    let mut db = parse_hii_package_list_at(data, 0, preferred_lang)?;
+    db.crc32 = Some(crc32_ieee(data));
+    Ok(db)
 }
 
 fn parse_hii_package_list_at(
@@ -244,9 +266,36 @@ fn parse_hii_package_list_at(
 /// UEFI HII package lists or standalone HII string/form packages and aggregate all discovered
 /// varstores, formsets, and questions.
 pub fn scan_hii_packages(blob: &[u8], preferred_lang: &str) -> Result<HiiDatabase> {
-    let mut aggregate = HiiDatabase::default();
-    let mut standalone_strings = StringPackageSet::new();
-    let mut standalone_forms: Vec<(usize, &[u8])> = Vec::new();
+    let mut aggregate = HiiDatabase {
+        crc32: Some(crc32_ieee(blob)),
+        ..HiiDatabase::default()
+    };
+
+    // Group standalone string and form packages sequentially so duplicate string IDs
+    // from separate standalone package pairs do not overwrite one another.
+    let mut pending_strings = StringPackageSet::new();
+    let mut pending_forms: Vec<(usize, &[u8])> = Vec::new();
+
+    let flush_standalone = |aggregate: &mut HiiDatabase,
+                            strings: &mut StringPackageSet,
+                            forms: &mut Vec<(usize, &[u8])>| {
+        if forms.is_empty() && strings.tables.is_empty() {
+            return;
+        }
+        let mut group_db = HiiDatabase {
+            languages: strings.languages(),
+            ..HiiDatabase::default()
+        };
+        for (form_off, form_pkg) in forms.drain(..) {
+            if let Ok(parsed) = parse_form_package(form_pkg, form_off, strings, preferred_lang) {
+                group_db.varstores.extend(parsed.varstores);
+                group_db.formsets.extend(parsed.formsets);
+                group_db.questions.extend(parsed.questions);
+            }
+        }
+        *strings = StringPackageSet::new();
+        aggregate.merge(group_db);
+    };
 
     let mut pos = 0usize;
     while pos < blob.len() {
@@ -260,6 +309,7 @@ pub fn scan_hii_packages(blob: &[u8], preferred_lang: &str) -> Result<HiiDatabas
                     || !db.varstores.is_empty()
                     || !db.languages.is_empty()
                 {
+                    flush_standalone(&mut aggregate, &mut pending_strings, &mut pending_forms);
                     aggregate.merge(db);
                     pos += list_len;
                     continue;
@@ -277,7 +327,16 @@ pub fn scan_hii_packages(blob: &[u8], preferred_lang: &str) -> Result<HiiDatabas
                 {
                     if let Ok(table) = parse_string_package(&blob[pos..pos + pkg_len], pos) {
                         if !table.strings.is_empty() {
-                            standalone_strings.push(table);
+                            // If we already collected standalone forms for the previous group,
+                            // flush that group before starting a new string package group.
+                            if !pending_forms.is_empty() {
+                                flush_standalone(
+                                    &mut aggregate,
+                                    &mut pending_strings,
+                                    &mut pending_forms,
+                                );
+                            }
+                            pending_strings.push(table);
                             pos += pkg_len;
                             continue;
                         }
@@ -293,7 +352,7 @@ pub fn scan_hii_packages(blob: &[u8], preferred_lang: &str) -> Result<HiiDatabas
                         parse_form_package(&blob[pos..pos + pkg_len], pos, &empty_strings, "")
                     {
                         if !parsed.formsets.is_empty() {
-                            standalone_forms.push((pos, &blob[pos..pos + pkg_len]));
+                            pending_forms.push((pos, &blob[pos..pos + pkg_len]));
                             pos += pkg_len;
                             continue;
                         }
@@ -305,23 +364,7 @@ pub fn scan_hii_packages(blob: &[u8], preferred_lang: &str) -> Result<HiiDatabas
         pos += 1;
     }
 
-    // Resolve any standalone raw form packages against standalone raw string packages
-    if !standalone_forms.is_empty() || !standalone_strings.tables.is_empty() {
-        let mut standalone_db = HiiDatabase {
-            languages: standalone_strings.languages(),
-            ..HiiDatabase::default()
-        };
-        for (form_off, form_pkg) in standalone_forms {
-            if let Ok(parsed) =
-                parse_form_package(form_pkg, form_off, &standalone_strings, preferred_lang)
-            {
-                standalone_db.varstores.extend(parsed.varstores);
-                standalone_db.formsets.extend(parsed.formsets);
-                standalone_db.questions.extend(parsed.questions);
-            }
-        }
-        aggregate.merge(standalone_db);
-    }
+    flush_standalone(&mut aggregate, &mut pending_strings, &mut pending_forms);
 
     Ok(aggregate)
 }

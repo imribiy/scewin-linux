@@ -40,6 +40,14 @@ pub enum SceError {
     BackupError(String),
     ByobError(String),
     CliError(String),
+    ReadOnly(String),
+    PartialWrite {
+        failed_var: String,
+        cause: String,
+        applied: Vec<String>,
+        rolled_back: Vec<String>,
+        rollback_errors: Vec<String>,
+    },
     UnsupportedPlatform(String),
 }
 
@@ -99,6 +107,28 @@ impl fmt::Display for SceError {
             Self::BackupError(msg) => write!(f, "Backup/restore error: {}", msg),
             Self::ByobError(msg) => write!(f, "BYOB SCELNX backend error: {}", msg),
             Self::CliError(msg) => write!(f, "CLI error: {}", msg),
+            Self::ReadOnly(msg) => write!(f, "Write blocked (read-only/dry-run policy): {}", msg),
+            Self::PartialWrite {
+                failed_var,
+                cause,
+                applied,
+                rolled_back,
+                rollback_errors,
+            } => {
+                write!(
+                    f,
+                    "Partial write failure on '{}': {} (previously written: [{}]; rolled back: [{}]{})",
+                    failed_var,
+                    cause,
+                    applied.join(", "),
+                    rolled_back.join(", "),
+                    if rollback_errors.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; rollback errors: {}", rollback_errors.join("; "))
+                    }
+                )
+            }
             Self::UnsupportedPlatform(msg) => write!(f, "Unsupported platform: {}", msg),
         }
     }

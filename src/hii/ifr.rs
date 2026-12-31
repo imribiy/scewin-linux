@@ -5,7 +5,7 @@
 use crate::error::{Result, SceError};
 use crate::hii::strings::StringPackageSet;
 use crate::hii::{HiiFormSet, HiiOption, HiiQuestion, HiiQuestionKind, HiiVarStore};
-use crate::types::{EfiVariableId, Guid};
+use crate::types::Guid;
 use std::collections::HashMap;
 
 /// UEFI IFR opcode constants (UEFI Spec v2.10, Section 34.3.8).
@@ -231,6 +231,9 @@ pub fn parse_form_package(
                     form_title: current_form_title.clone(),
                     varstore_id: qh.varstore_id,
                     varstore: None,
+                    varstore_is_efi: false,
+                    varstore_size: None,
+                    varstore_attributes: None,
                     offset: qh.var_offset as usize,
                     width,
                     default_value: None,
@@ -310,6 +313,9 @@ pub fn parse_form_package(
                     form_title: current_form_title.clone(),
                     varstore_id: qh.varstore_id,
                     varstore: None,
+                    varstore_is_efi: false,
+                    varstore_size: None,
+                    varstore_attributes: None,
                     offset: qh.var_offset as usize,
                     width,
                     default_value: None,
@@ -345,6 +351,9 @@ pub fn parse_form_package(
                     form_title: current_form_title.clone(),
                     varstore_id: qh.varstore_id,
                     varstore: None,
+                    varstore_is_efi: false,
+                    varstore_size: None,
+                    varstore_attributes: None,
                     offset: qh.var_offset as usize,
                     width: 1,
                     default_value,
@@ -378,6 +387,9 @@ pub fn parse_form_package(
                     form_title: current_form_title.clone(),
                     varstore_id: qh.varstore_id,
                     varstore: None,
+                    varstore_is_efi: false,
+                    varstore_size: None,
+                    varstore_attributes: None,
                     offset: qh.var_offset as usize,
                     width,
                     default_value: None,
@@ -439,22 +451,32 @@ pub fn parse_form_package(
         pos += length;
     }
 
-    // Flush any unclosed questions if the IFR stream ended without trailing EFI_IFR_END
-    while let Some(entry) = scope_stack.pop() {
-        if let ScopeEntry::Question(q) = entry {
-            out.questions.push(*q);
-        }
+    // Reject unclosed scopes (missing EFI_IFR_END) instead of silently accepting truncated IFR.
+    if !scope_stack.is_empty() {
+        return Err(SceError::HiiParse {
+            offset: base_offset + pos,
+            message: format!(
+                "Unclosed IFR scope(s): {} missing EFI_IFR_END opcode(s)",
+                scope_stack.len()
+            ),
+        });
     }
 
-    // Resolve varstore_id -> EfiVariableId for all questions in this form package
-    let varstore_map: HashMap<u16, EfiVariableId> = out
-        .varstores
-        .iter()
-        .map(|vs| (vs.id, vs.efi_variable_id()))
-        .collect();
+    // Resolve varstore_id -> HiiVarStore metadata for all questions in this form package.
+    let varstore_map: HashMap<u16, &HiiVarStore> =
+        out.varstores.iter().map(|vs| (vs.id, vs)).collect();
     for q in &mut out.questions {
         if q.varstore_id != 0 {
-            q.varstore = varstore_map.get(&q.varstore_id).cloned();
+            if let Some(vs) = varstore_map.get(&q.varstore_id) {
+                q.varstore = Some(vs.efi_variable_id());
+                q.varstore_is_efi = vs.is_efi;
+                q.varstore_size = if vs.size > 0 {
+                    Some(vs.size as usize)
+                } else {
+                    None
+                };
+                q.varstore_attributes = vs.attributes;
+            }
         }
     }
 

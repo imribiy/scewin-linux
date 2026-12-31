@@ -42,7 +42,9 @@ pub struct ByobExecutionResult {
     pub binary: PathBuf,
     pub args: Vec<String>,
     pub dry_run: bool,
+    pub success: bool,
     pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -167,7 +169,9 @@ impl ByobConfig {
                 binary: self.scelnx_bin.clone(),
                 args,
                 dry_run: true,
+                success: true,
                 exit_code: None,
+                signal: None,
                 stdout: String::new(),
                 stderr: String::new(),
             });
@@ -186,11 +190,21 @@ impl ByobConfig {
                 ))
             })?;
 
+        #[cfg(unix)]
+        let signal = {
+            use std::os::unix::process::ExitStatusExt;
+            output.status.signal()
+        };
+        #[cfg(not(unix))]
+        let signal = None;
+
         Ok(ByobExecutionResult {
             binary: self.scelnx_bin.clone(),
             args,
             dry_run: false,
+            success: output.status.success(),
             exit_code: output.status.code(),
+            signal,
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })

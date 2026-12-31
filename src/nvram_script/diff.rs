@@ -123,7 +123,7 @@ fn find_matching_question<'a>(
 }
 
 fn format_bytes_for_question(q: &ScriptQuestion, bytes: &[u8]) -> String {
-    let hex_digits = (q.width * 2).max(2);
+    let hex_digits = q.width.saturating_mul(2).clamp(2, 16);
     match &q.value {
         QuestionValue::Options(opts) => {
             if let Some(val) = decode_uint_le(bytes) {
@@ -142,6 +142,20 @@ fn format_bytes_for_question(q: &ScriptQuestion, bytes: &[u8]) -> String {
             }
         }
         QuestionValue::Text(_) => {
+            if q.text_encoding == Some(crate::nvram_script::StringEncoding::Utf16Le)
+                && bytes.len() >= 2
+                && bytes.len().is_multiple_of(2)
+            {
+                let mut units = Vec::with_capacity(bytes.len() / 2);
+                for pair in bytes.as_chunks::<2>().0 {
+                    let code = u16::from_le_bytes(*pair);
+                    if code == 0 {
+                        break;
+                    }
+                    units.push(code);
+                }
+                return format!("\"{}\"", String::from_utf16_lossy(&units));
+            }
             let trimmed = match bytes.iter().position(|&b| b == 0) {
                 Some(end) => &bytes[..end],
                 None => bytes,

@@ -102,11 +102,11 @@ pub fn find_hiidb_var(store: &dyn EfiVarStore) -> Result<EfiVariableId> {
             return Ok(candidate);
         }
     }
-    // Fallback: scan listed variables for matching GUID
+    // Fallback: scan listed variables requiring BOTH the standard HiiDB GUID and name.
     if let Ok(vars) = store.list_vars() {
         if let Some(found) = vars
             .into_iter()
-            .find(|v| v.guid == guid || v.name.eq_ignore_ascii_case("hiidb"))
+            .find(|v| v.guid == guid && v.name.eq_ignore_ascii_case("hiidb"))
         {
             return Ok(found);
         }
@@ -127,7 +127,7 @@ pub fn read_live_hiidb_bytes(store: &dyn EfiVarStore, mem_path: &Path) -> Result
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             SceError::PermissionDenied {
                 path: mem_path.to_path_buf(),
-                hint: "Reading live HiiDB requires root and /dev/mem access (or boot with iomem=relaxed, or place hiidump.bin in this folder).".to_string(),
+                hint: "Reading live HiiDB requires root /dev/mem access. On systems with Kernel Lockdown / Secure Boot, use an offline HII dump via --hii <hiidump.bin> or place hiidump.bin in this folder.".to_string(),
             }
         } else {
             SceError::io(mem_path, e)
@@ -143,7 +143,7 @@ pub fn read_live_hiidb_bytes(store: &dyn EfiVarStore, mem_path: &Path) -> Result
             SceError::PermissionDenied {
                 path: mem_path.to_path_buf(),
                 hint: format!(
-                    "Kernel blocked /dev/mem read at 0x{:X} ({} bytes). Try kernel parameter `iomem=relaxed` or place hiidump.bin in this folder.",
+                    "Kernel blocked /dev/mem read at 0x{:X} ({} bytes). Supply an offline HII dump with --hii <hiidump.bin> or place hiidump.bin in this folder.",
                     ptr.phys_addr, ptr.size
                 ),
             }

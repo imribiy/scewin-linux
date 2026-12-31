@@ -2,11 +2,14 @@
 //! patching, and checksum-verified backup/rollback.
 
 pub mod backup;
+pub(crate) mod dirfd;
 pub mod immutable;
 pub mod patch;
 pub mod store;
 
-pub use backup::{BackupEntry, BackupManager, BackupManifest};
+pub use backup::{
+    transactional_write_vars, unique_backup_dir, BackupEntry, BackupManager, BackupManifest,
+};
 pub use immutable::ImmutableGuard;
 pub use patch::{apply_patches_to_var, VarPatch};
 pub use store::{

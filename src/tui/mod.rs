@@ -40,8 +40,15 @@ pub fn run_tui(config: TuiConfig) -> Result<()> {
             Ok(0) => {}
             Ok(n) => {
                 for ev in parse_input_events(&buf[..n]) {
+                    let was_confirming = app.pending_import.is_some();
                     app.handle_event(ev);
                     if app.should_quit {
+                        break;
+                    }
+                    // If this event opened the confirmation screen, stop processing
+                    // any remaining batched input so the confirmation screen is rendered
+                    // and flushed before accepting confirmation input.
+                    if !was_confirming && app.pending_import.is_some() {
                         break;
                     }
                 }
@@ -190,6 +197,7 @@ mod tests {
             var_override: String::new(),
             backup_dir: backup_dir.to_string_lossy().into_owned(),
             lang: "en-US".to_string(),
+            write_policy: crate::types::WritePolicy::Apply,
         });
 
         // 1. Click Export NVRAM
@@ -204,16 +212,18 @@ mod tests {
             .replace("*[01]Enabled", " [01]Enabled");
         fs::write(&script_path, edited).unwrap();
 
-        // 3. Click Import NVRAM -> shows confirmation
+        // 3. Click Import NVRAM -> shows confirmation (defaulting to CancelImport)
         click_button(&mut app, ButtonId::Import);
         assert!(app.pending_import.is_some());
+        assert_eq!(app.selected, ButtonId::CancelImport);
         assert_eq!(store.read_var(&var_id).unwrap().data, initial_data);
 
-        // 4. Click Confirm Import -> applies change & writes backup
+        // 4. Click Confirm Import -> applies change & writes unique backup
         click_button(&mut app, ButtonId::ConfirmImport);
         assert!(app.pending_import.is_none());
         assert_eq!(store.read_var(&var_id).unwrap().data[0x10], 0x00);
-        assert!(backup_dir.join("manifest.txt").is_file());
+        let saved_backup = app.last_backup_dir.as_ref().expect("backup dir recorded");
+        assert!(saved_backup.join("manifest.txt").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

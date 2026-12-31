@@ -11,10 +11,13 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
-    use std::fs::{File, OpenOptions};
+    use std::ffi::{CStr, CString};
+    use std::fs::File;
     use std::io;
-    use std::os::fd::AsRawFd;
-    use std::os::raw::{c_int, c_ulong};
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::raw::{c_char, c_int, c_ulong};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
 
     /// `FS_IMMUTABLE_FL` from `<linux/fs.h>`.
     pub const FS_IMMUTABLE_FL: c_int = 0x0000_0010;
@@ -31,6 +34,9 @@ mod linux_impl {
     #[cfg(target_pointer_width = "32")]
     const FS_IOC_SETFLAGS: c_ulong = 0x4004_6602;
 
+    use crate::efivarfs::dirfd::sys::{O_CLOEXEC, O_NOFOLLOW, O_RDONLY};
+    const AT_FDCWD: c_int = -100;
+
     // Linux errno constants for filesystems that do not support ext2/fs flags.
     const EINVAL: i32 = 22;
     const ENOTTY: i32 = 25;
@@ -40,11 +46,13 @@ mod linux_impl {
     #[cfg(not(target_env = "musl"))]
     extern "C" {
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
     }
 
     #[cfg(target_env = "musl")]
     extern "C" {
         fn ioctl(fd: c_int, request: c_int, ...) -> c_int;
+        fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
     }
 
     #[inline]
@@ -67,32 +75,50 @@ mod linux_impl {
     }
 
     /// RAII guard that clears `FS_IMMUTABLE_FL` on an existing file and restores
-    /// the original flags on drop if `FS_IMMUTABLE_FL` was originally set.
+    /// the original flags on [`ImmutableGuard::restore`] (or best-effort on drop).
     #[derive(Debug)]
     pub struct ImmutableGuard {
         file: Option<File>,
+        path: PathBuf,
         original_flags: c_int,
         was_immutable: bool,
     }
 
     impl ImmutableGuard {
-        /// Inspect `path` and clear `FS_IMMUTABLE_FL` if set.
-        ///
-        /// If the file does not yet exist, or the underlying filesystem does not
-        /// support `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` (`ENOTTY`, `EOPNOTSUPP`,
-        /// `EINVAL`, `ENOSYS`), this succeeds as a no-op guard.
+        /// Inspect `path` (without following symlinks) and clear `FS_IMMUTABLE_FL` if set.
         pub fn clear_if_immutable(path: &Path) -> Result<Self> {
-            let file = match OpenOptions::new().read(true).open(path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                SceError::io(
+                    path,
+                    io::Error::new(io::ErrorKind::InvalidInput, "Path contains NUL byte"),
+                )
+            })?;
+            Self::clear_if_immutable_at(AT_FDCWD, &cpath, path)
+        }
+
+        /// Inspect `name` relative to `dir_fd` (without following symlinks) and clear
+        /// `FS_IMMUTABLE_FL` if set.
+        pub fn clear_if_immutable_at(
+            dir_fd: RawFd,
+            name: &CStr,
+            display_path: &Path,
+        ) -> Result<Self> {
+            // SAFETY: `name` is a valid NUL-terminated C string; `dir_fd` is a valid dir FD or AT_FDCWD.
+            let fd = unsafe { openat(dir_fd, name.as_ptr(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC) };
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
                     return Ok(Self {
                         file: None,
+                        path: display_path.to_path_buf(),
                         original_flags: 0,
                         was_immutable: false,
                     });
                 }
-                Err(e) => return Err(SceError::io(path, e)),
-            };
+                return Err(SceError::io(display_path, err));
+            }
+            // SAFETY: `fd` was just returned by `openat` and is owned by `file`.
+            let file = unsafe { File::from_raw_fd(fd) };
 
             let mut flags: c_int = 0;
             // SAFETY: `file.as_raw_fd()` is a valid open file descriptor, and
@@ -103,16 +129,18 @@ mod linux_impl {
                 if is_unsupported_ioctl_err(&err) {
                     return Ok(Self {
                         file: None,
+                        path: display_path.to_path_buf(),
                         original_flags: 0,
                         was_immutable: false,
                     });
                 }
-                return Err(SceError::io(path, err));
+                return Err(SceError::io(display_path, err));
             }
 
             if (flags & FS_IMMUTABLE_FL) == 0 {
                 return Ok(Self {
                     file: None,
+                    path: display_path.to_path_buf(),
                     original_flags: flags,
                     was_immutable: false,
                 });
@@ -126,18 +154,36 @@ mod linux_impl {
                 if is_unsupported_ioctl_err(&err) {
                     return Ok(Self {
                         file: None,
+                        path: display_path.to_path_buf(),
                         original_flags: flags,
                         was_immutable: false,
                     });
                 }
-                return Err(SceError::io(path, err));
+                return Err(SceError::io(display_path, err));
             }
 
             Ok(Self {
                 file: Some(file),
+                path: display_path.to_path_buf(),
                 original_flags: flags,
                 was_immutable: true,
             })
+        }
+
+        /// Explicitly restore `FS_IMMUTABLE_FL` if it was cleared, returning any OS error.
+        pub fn restore(mut self) -> Result<()> {
+            if self.was_immutable {
+                self.was_immutable = false;
+                if let Some(ref file) = self.file {
+                    let mut restore = self.original_flags;
+                    // SAFETY: `file.as_raw_fd()` is valid until `self.file` is dropped.
+                    let rc = unsafe { call_ioctl(file.as_raw_fd(), FS_IOC_SETFLAGS, &mut restore) };
+                    if rc != 0 {
+                        return Err(SceError::io(&self.path, io::Error::last_os_error()));
+                    }
+                }
+            }
+            Ok(())
         }
 
         /// Returns `true` if `FS_IMMUTABLE_FL` was set and cleared by this guard.
@@ -170,6 +216,10 @@ mod non_linux_impl {
     impl ImmutableGuard {
         pub fn clear_if_immutable(_path: &Path) -> Result<Self> {
             Ok(Self)
+        }
+
+        pub fn restore(self) -> Result<()> {
+            Ok(())
         }
 
         pub fn was_immutable(&self) -> bool {

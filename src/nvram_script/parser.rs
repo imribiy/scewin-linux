@@ -3,6 +3,7 @@
 use crate::error::{Result, SceError};
 use crate::nvram_script::{
     decode_hex_bytes, parse_hex_u64, NvramScript, QuestionValue, ScriptOption, ScriptQuestion,
+    StringEncoding,
 };
 use crate::types::{EfiVariableId, Guid};
 use std::str::FromStr;
@@ -18,6 +19,7 @@ struct QuestionBuilder {
     width: Option<usize>,
     varstore: Option<EfiVariableId>,
     bios_default: Option<String>,
+    text_encoding: Option<StringEncoding>,
     options: Option<Vec<ScriptOption>>,
     raw_value: Option<(usize, String)>,
 }
@@ -79,6 +81,7 @@ impl QuestionBuilder {
             width,
             varstore: self.varstore,
             bios_default: self.bios_default,
+            text_encoding: self.text_encoding,
             value,
         })
     }
@@ -147,7 +150,7 @@ pub fn parse_nvram_script(input: &str) -> Result<NvramScript> {
             }
             in_options = false;
             seen_question = true;
-            current = Some(QuestionBuilder::new(line_no, val.to_string()));
+            current = Some(QuestionBuilder::new(line_no, unescape_line_text(val)));
             continue;
         }
 
@@ -163,6 +166,15 @@ pub fn parse_nvram_script(input: &str) -> Result<NvramScript> {
                 continue;
             }
             if key.eq_ignore_ascii_case("HIICrc32") {
+                let cleaned = strip_inline_comment(val);
+                let crc = parse_hex_u64(cleaned)
+                    .ok()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| SceError::ScriptParse {
+                        line: line_no,
+                        message: format!("Invalid hex HIICrc32 value: '{}'", cleaned),
+                    })?;
+                script.hii_crc32 = Some(crc);
                 continue;
             }
             return Err(SceError::ScriptParse {
@@ -182,13 +194,26 @@ pub fn parse_nvram_script(input: &str) -> Result<NvramScript> {
 
         if key.eq_ignore_ascii_case("Help String") {
             if !val.is_empty() {
-                builder.help_string = Some(val.to_string());
+                builder.help_string = Some(unescape_line_text(val));
             }
         } else if key.eq_ignore_ascii_case("Map String") {
             let cleaned = strip_inline_comment(val);
             if !cleaned.is_empty() {
-                builder.map_string = Some(cleaned.to_string());
+                builder.map_string = Some(unescape_line_text(cleaned));
             }
+        } else if key.eq_ignore_ascii_case("Encoding") {
+            let cleaned = strip_inline_comment(val);
+            let enc = match cleaned.to_ascii_uppercase().as_str() {
+                "UTF-16LE" | "UTF16LE" | "UCS-2" | "UCS2" => StringEncoding::Utf16Le,
+                "UTF-8" | "UTF8" | "ASCII" => StringEncoding::Utf8,
+                _ => {
+                    return Err(SceError::ScriptParse {
+                        line: line_no,
+                        message: format!("Unsupported Encoding value: '{}'", cleaned),
+                    });
+                }
+            };
+            builder.text_encoding = Some(enc);
         } else if key.eq_ignore_ascii_case("Token") {
             let cleaned = strip_inline_comment(val);
             let parsed = parse_hex_u64(cleaned)
@@ -222,7 +247,7 @@ pub fn parse_nvram_script(input: &str) -> Result<NvramScript> {
         } else if key.eq_ignore_ascii_case("BIOS Default") {
             let cleaned = strip_inline_comment_respecting_quotes(val);
             if !cleaned.is_empty() {
-                builder.bios_default = Some(cleaned.to_string());
+                builder.bios_default = Some(unescape_line_text(cleaned));
             }
         } else if key.eq_ignore_ascii_case("VarStore") {
             let cleaned = strip_inline_comment(val);
@@ -257,10 +282,43 @@ pub fn parse_nvram_script(input: &str) -> Result<NvramScript> {
 }
 
 fn strip_inline_comment(s: &str) -> &str {
-    match s.find("//") {
-        Some(pos) => s[..pos].trim(),
-        None => s.trim(),
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            return s[..i].trim();
+        }
+        i += 1;
     }
+    s.trim()
+}
+
+fn unescape_line_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('/') => out.push_str("//"),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn strip_inline_comment_respecting_quotes(s: &str) -> &str {
@@ -308,7 +366,9 @@ fn parse_varstore_spec(s: &str) -> Option<EfiVariableId> {
             let guid_str = trimmed[open + 1..open + 1 + close].trim();
             if !name.is_empty() {
                 if let Ok(guid) = Guid::from_str(guid_str) {
-                    return Some(EfiVariableId::new(name, guid));
+                    if let Ok(id) = EfiVariableId::try_new(name, guid) {
+                        return Some(id);
+                    }
                 }
             }
         }
@@ -342,7 +402,7 @@ fn parse_option_line(line: &str, line_no: usize) -> Result<ScriptOption> {
         message: format!("Invalid hex option value '[{}]' in Options line", hex_part),
     })?;
 
-    let label = after_open[close_idx + 1..].trim().to_string();
+    let label = unescape_line_text(after_open[close_idx + 1..].trim());
     Ok(ScriptOption {
         value,
         label,
@@ -354,6 +414,20 @@ fn parse_value_field(raw: &str, width: usize, line_no: usize) -> Result<Question
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(QuestionValue::Text(String::new()));
+    }
+
+    // Explicit raw byte sequence: `raw<0011>` (preserves byte order at any width, including <= 8)
+    if let Some(inner) = trimmed
+        .strip_prefix("raw<")
+        .or_else(|| trimmed.strip_prefix("RAW<"))
+        .and_then(|s| s.strip_suffix('>'))
+    {
+        let hex = inner.trim();
+        let bytes = decode_hex_bytes(hex).map_err(|_| SceError::ScriptParse {
+            line: line_no,
+            message: format!("Invalid raw hex byte sequence 'raw<{}>'", hex),
+        })?;
+        return Ok(QuestionValue::RawBytes(bytes));
     }
 
     // Angle-bracketed hex: `<0041>` or raw byte blob `<010203...>`
@@ -376,7 +450,7 @@ fn parse_value_field(raw: &str, width: usize, line_no: usize) -> Result<Question
     // Quoted string: `"text"`
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         let inner = &trimmed[1..trimmed.len() - 1];
-        let unescaped = inner.replace("\\\"", "\"").replace("\\\\", "\\");
+        let unescaped = unescape_line_text(inner);
         return Ok(QuestionValue::Text(unescaped));
     }
 

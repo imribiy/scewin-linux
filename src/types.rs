@@ -2,6 +2,25 @@ use crate::error::{Result, SceError};
 use std::fmt;
 use std::str::FromStr;
 
+/// Write policy enforced across CLI, TUI, and native backend operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WritePolicy {
+    /// Preview changes without writing to NVRAM.
+    #[default]
+    DryRun,
+    /// Strictly read-only: all NVRAM write operations are blocked.
+    ReadOnly,
+    /// Allow live NVRAM writes (still requires a verified unique pre-write backup).
+    Apply,
+}
+
+impl WritePolicy {
+    /// Returns `true` if live NVRAM writes are permitted under this policy.
+    pub fn allows_writes(self) -> bool {
+        matches!(self, Self::Apply)
+    }
+}
+
 /// Standard UEFI GUID (mixed-endian binary layout per UEFI Specification).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Guid {
@@ -83,6 +102,9 @@ impl FromStr for Guid {
             || parts[2].len() != 4
             || parts[3].len() != 4
             || parts[4].len() != 12
+            || !parts
+                .iter()
+                .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return Err(SceError::InvalidGuid(s.to_string()));
         }
@@ -125,6 +147,44 @@ impl EfiVariableId {
         }
     }
 
+    /// Construct an [`EfiVariableId`] after validating that `name` is a single safe
+    /// filename component (no path separators, NUL bytes, `.`, or `..`).
+    pub fn try_new(name: impl Into<String>, guid: Guid) -> Result<Self> {
+        let name = name.into();
+        Self::validate_name(&name)?;
+        Ok(Self { name, guid })
+    }
+
+    /// Validate that a UEFI variable name is a single normal filename component
+    /// safe to join inside a directory without path traversal.
+    pub fn validate_name(name: &str) -> Result<()> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return Err(SceError::InvalidVariableId(format!(
+                "Unsafe UEFI variable name '{}'",
+                name
+            )));
+        }
+        let mut comps = std::path::Path::new(name).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => Ok(()),
+            _ => Err(SceError::InvalidVariableId(format!(
+                "Unsafe UEFI variable name '{}'",
+                name
+            ))),
+        }
+    }
+
+    /// Validate that this variable ID is safe for filesystem operations.
+    pub fn validate(&self) -> Result<()> {
+        Self::validate_name(&self.name)
+    }
+
     pub fn filename(&self) -> String {
         format!("{}-{}", self.name, self.guid.to_canonical_string())
     }
@@ -140,19 +200,20 @@ impl FromStr for EfiVariableId {
     type Err = SceError;
 
     fn from_str(s: &str) -> Result<Self> {
-        // Canonical GUID is always 36 chars at the end, preceded by '-'.
+        // Canonical GUID is always 36 ASCII chars at the end, preceded by '-'.
         if s.len() <= 37 {
             return Err(SceError::InvalidVariableId(s.to_string()));
         }
         let split_at = s.len() - 37;
+        if !s.is_char_boundary(split_at) || !s.is_char_boundary(split_at + 1) {
+            return Err(SceError::InvalidVariableId(s.to_string()));
+        }
         let bytes = s.as_bytes();
         if bytes[split_at] != b'-' {
             return Err(SceError::InvalidVariableId(s.to_string()));
         }
         let name = &s[..split_at];
-        if name.is_empty() {
-            return Err(SceError::InvalidVariableId(s.to_string()));
-        }
+        Self::validate_name(name)?;
         let guid = Guid::from_str(&s[split_at + 1..])?;
         Ok(Self {
             name: name.to_string(),

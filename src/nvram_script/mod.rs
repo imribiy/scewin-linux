@@ -11,10 +11,21 @@ pub use serializer::serialize_nvram_script;
 use crate::error::{Result, SceError};
 use crate::types::EfiVariableId;
 
+/// Text encoding used when serializing/encoding `QuestionValue::Text` to NVRAM bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StringEncoding {
+    /// NUL-padded ASCII / UTF-8 bytes.
+    #[default]
+    Utf8,
+    /// UEFI HII UCS-2 / UTF-16LE (2 bytes per code unit, NUL-padded).
+    Utf16Le,
+}
+
 /// Parsed representation of an AMI SCEWIN `nvram.txt` script.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NvramScript {
     pub header_comments: Vec<String>,
+    pub hii_crc32: Option<u32>,
     pub default_varstore: Option<EfiVariableId>,
     pub questions: Vec<ScriptQuestion>,
 }
@@ -30,6 +41,7 @@ pub struct ScriptQuestion {
     pub width: usize,
     pub varstore: Option<EfiVariableId>,
     pub bios_default: Option<String>,
+    pub text_encoding: Option<StringEncoding>,
     pub value: QuestionValue,
 }
 
@@ -101,22 +113,12 @@ impl ScriptQuestion {
                 encode_uint_le(&self.setup_question, first.value, self.width)
             }
             QuestionValue::Numeric(val) => encode_uint_le(&self.setup_question, *val, self.width),
-            QuestionValue::Text(s) => {
-                let bytes = s.as_bytes();
-                if bytes.len() > self.width {
-                    return Err(SceError::ScriptValidation {
-                        question: self.setup_question.clone(),
-                        message: format!(
-                            "Text value length {} exceeds width {}",
-                            bytes.len(),
-                            self.width
-                        ),
-                    });
-                }
-                let mut out = vec![0u8; self.width];
-                out[..bytes.len()].copy_from_slice(bytes);
-                Ok(out)
-            }
+            QuestionValue::Text(s) => encode_text_bytes(
+                &self.setup_question,
+                s,
+                self.width,
+                self.text_encoding.unwrap_or_default(),
+            ),
             QuestionValue::RawBytes(bytes) => {
                 if bytes.len() != self.width {
                     return Err(SceError::ScriptValidation {
@@ -135,7 +137,7 @@ impl ScriptQuestion {
 
     /// Formats the current value in a human-readable SCEWIN-style representation.
     pub fn display_value(&self) -> String {
-        let hex_digits = (self.width * 2).max(2);
+        let hex_digits = self.width.saturating_mul(2).clamp(2, 16);
         match &self.value {
             QuestionValue::Options(opts) => match opts.iter().find(|o| o.selected) {
                 Some(opt) => format!("[{:0width$X}]{}", opt.value, opt.label, width = hex_digits),
@@ -144,8 +146,8 @@ impl ScriptQuestion {
             QuestionValue::Numeric(v) => format!("<{:0width$X}>", v, width = hex_digits),
             QuestionValue::Text(s) => format!("\"{}\"", s),
             QuestionValue::RawBytes(bytes) => {
-                let mut s = String::with_capacity(bytes.len() * 2 + 2);
-                s.push('<');
+                let mut s = String::with_capacity(bytes.len() * 2 + 5);
+                s.push_str("raw<");
                 for b in bytes {
                     s.push_str(&format!("{:02X}", b));
                 }
@@ -251,14 +253,11 @@ impl ScriptQuestion {
                     } else {
                         trimmed
                     };
-                if width > 0 && unwrapped.len() > width {
-                    return Err(SceError::InvalidValue(format!(
-                        "Text '{}' ({} bytes) exceeds width {} for '{}'",
-                        unwrapped,
-                        unwrapped.len(),
-                        width,
-                        self.setup_question
-                    )));
+                let encoding = self.text_encoding.unwrap_or_default();
+                // Validate that the string fits in `width` under the active encoding.
+                if width > 0 {
+                    encode_text_bytes(&self.setup_question, unwrapped, width, encoding)
+                        .map_err(|e| SceError::InvalidValue(e.to_string()))?;
                 }
                 *cur = unwrapped.to_string();
                 Ok(())
@@ -380,12 +379,12 @@ pub fn validate_script(script: &NvramScript) -> Result<()> {
                 }
             }
             QuestionValue::Text(s) => {
-                if s.len() > q.width {
-                    return Err(SceError::ScriptValidation {
-                        question: q.setup_question.clone(),
-                        message: format!("Text value length {} exceeds width {}", s.len(), q.width),
-                    });
-                }
+                encode_text_bytes(
+                    &q.setup_question,
+                    s,
+                    q.width,
+                    q.text_encoding.unwrap_or_default(),
+                )?;
             }
             QuestionValue::RawBytes(bytes) => {
                 if bytes.len() != q.width {
@@ -402,6 +401,56 @@ pub fn validate_script(script: &NvramScript) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn encode_text_bytes(
+    question: &str,
+    s: &str,
+    width: usize,
+    encoding: StringEncoding,
+) -> Result<Vec<u8>> {
+    match encoding {
+        StringEncoding::Utf8 => {
+            let bytes = s.as_bytes();
+            if bytes.len() > width {
+                return Err(SceError::ScriptValidation {
+                    question: question.to_string(),
+                    message: format!("Text value length {} exceeds width {}", bytes.len(), width),
+                });
+            }
+            let mut out = vec![0u8; width];
+            out[..bytes.len()].copy_from_slice(bytes);
+            Ok(out)
+        }
+        StringEncoding::Utf16Le => {
+            if !width.is_multiple_of(2) {
+                return Err(SceError::ScriptValidation {
+                    question: question.to_string(),
+                    message: format!("UTF-16LE text width {} must be even", width),
+                });
+            }
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let byte_len = units.len().saturating_mul(2);
+            if byte_len > width {
+                return Err(SceError::ScriptValidation {
+                    question: question.to_string(),
+                    message: format!(
+                        "UTF-16LE text length {} bytes ({} UTF-16 units) exceeds width {} bytes",
+                        byte_len,
+                        units.len(),
+                        width
+                    ),
+                });
+            }
+            let mut out = vec![0u8; width];
+            for (i, u) in units.into_iter().enumerate() {
+                let pair = u.to_le_bytes();
+                out[i * 2] = pair[0];
+                out[i * 2 + 1] = pair[1];
+            }
+            Ok(out)
+        }
+    }
 }
 
 pub(crate) fn fits_in_width(value: u64, width: usize) -> bool {
@@ -451,10 +500,7 @@ fn parse_flexible_u64(s: &str) -> std::result::Result<u64, ()> {
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         return u64::from_str_radix(hex, 16).map_err(|_| ());
     }
-    if let Ok(dec) = t.parse::<u64>() {
-        return Ok(dec);
-    }
-    u64::from_str_radix(t, 16).map_err(|_| ())
+    t.parse::<u64>().map_err(|_| ())
 }
 
 pub(crate) fn decode_hex_bytes(hex: &str) -> std::result::Result<Vec<u8>, ()> {

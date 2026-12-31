@@ -180,6 +180,10 @@ pub fn help_text() -> String {
     );
     let _ = writeln!(
         out,
+        "  --readonly                   Strictly disable all NVRAM writes (overrides --apply)"
+    );
+    let _ = writeln!(
+        out,
         "  --dry-run                    Preview changes without writing NVRAM (default for writes)"
     );
     let _ = writeln!(
@@ -249,6 +253,54 @@ fn resolve_backup_dir(global: &GlobalOptions) -> PathBuf {
     PathBuf::from("scewin-backups").join(stamp)
 }
 
+fn validate_byob_options(
+    global: &GlobalOptions,
+    var: Option<&str>,
+    unsupported_hii: bool,
+    unsupported_script: bool,
+    is_mutation: bool,
+    dry_run: bool,
+) -> Result<()> {
+    if global.efivars_dir.is_some() {
+        return Err(SceError::ByobError(
+            "Option --efivars-dir is not supported with --backend byob-scelnx \
+             (SCELNX cannot be isolated from live system firmware)."
+                .to_string(),
+        ));
+    }
+    if var.is_some() {
+        return Err(SceError::ByobError(
+            "Option --var is not supported with --backend byob-scelnx.".to_string(),
+        ));
+    }
+    if global.backup_dir.is_some() {
+        return Err(SceError::ByobError(
+            "Option --backup-dir is not supported with --backend byob-scelnx.".to_string(),
+        ));
+    }
+    if unsupported_hii {
+        return Err(SceError::ByobError(
+            "Option --hii is not supported for this command with --backend byob-scelnx."
+                .to_string(),
+        ));
+    }
+    if unsupported_script {
+        return Err(SceError::ByobError(
+            "Option --script is not supported for this command with --backend byob-scelnx."
+                .to_string(),
+        ));
+    }
+    if is_mutation && !dry_run {
+        return Err(SceError::ByobError(
+            "BYOB SCELNX --apply is disabled until verified full-NVRAM snapshot and rollback \
+             support is implemented. Use --dry-run to preview the translated command, or use \
+             the native backend."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn run_byob(global: &GlobalOptions, req: &ByobRequest, dry_run: bool) -> Result<String> {
     let config = ByobConfig::resolve(global.scelnx_bin.clone())?;
     config.validate_binary()?;
@@ -273,19 +325,22 @@ fn run_byob(global: &GlobalOptions, req: &ByobRequest, dry_run: bool) -> Result<
         let _ = writeln!(out, "[stderr]\n{}", res.stderr.trim_end());
     }
 
-    if let Some(code) = res.exit_code {
-        if code != 0 {
-            return Err(SceError::ByobError(format!(
-                "SCELNX exited with status {} for `{}`{}",
-                code,
-                cmd_line,
-                if res.stderr.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", res.stderr.trim())
-                }
-            )));
-        }
+    if !res.success {
+        let status_desc = match (res.exit_code, res.signal) {
+            (Some(code), _) => format!("exited with status {}", code),
+            (None, Some(sig)) => format!("terminated by signal {}", sig),
+            (None, None) => "terminated abnormally".to_string(),
+        };
+        return Err(SceError::ByobError(format!(
+            "SCELNX {} for `{}`{}",
+            status_desc,
+            cmd_line,
+            if res.stderr.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", res.stderr.trim())
+            }
+        )));
     }
 
     Ok(out)
@@ -500,6 +555,7 @@ fn cmd_export(
     var: Option<&str>,
 ) -> Result<String> {
     if global.backend == BackendKind::ByobScelnx {
+        validate_byob_options(global, var, false, false, false, global.dry_run_flag)?;
         let script_path = out_file.ok_or_else(|| {
             SceError::CliError(
                 "BYOB export requires an output script path (/s <file> or --out <file>)."
@@ -575,6 +631,7 @@ fn cmd_import(
     let dry_run = global.mutating_dry_run();
 
     if global.backend == BackendKind::ByobScelnx {
+        validate_byob_options(global, var, hii_file.is_some(), false, true, dry_run)?;
         let req = ByobRequest::Import {
             script_path: script_file.to_path_buf(),
             lang: global.lang.clone(),
@@ -647,6 +704,14 @@ fn cmd_set(
     let dry_run = global.mutating_dry_run();
 
     if global.backend == BackendKind::ByobScelnx {
+        validate_byob_options(
+            global,
+            var,
+            hii_file.is_some(),
+            script_file.is_some(),
+            true,
+            dry_run,
+        )?;
         let req = ByobRequest::ModifySingle {
             question: question.to_string(),
             value: value.to_string(),
@@ -750,8 +815,9 @@ fn cmd_tui(
             .backup_dir
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "./scewin-backups/tui-latest".to_string()),
+            .unwrap_or_else(|| "./scewin-backups".to_string()),
         lang: global.preferred_lang().to_string(),
+        write_policy: global.tui_write_policy(),
     };
     run_tui(config)?;
     Ok(String::new())

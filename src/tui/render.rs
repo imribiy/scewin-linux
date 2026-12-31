@@ -30,8 +30,13 @@ pub fn render_frame(app: &TuiApp, width: u16, height: u16) -> (String, LayoutHit
     let left_col = (w.saturating_sub(box_w)) / 2 + 1; // 1-based terminal column
     let inner_w = box_w.saturating_sub(2);
 
-    let wrapped_status = wrap_lines(&app.status_lines, inner_w.saturating_sub(4), 8);
-    let status_rows = wrapped_status.len().clamp(1, 8);
+    let max_status_rows = h.saturating_sub(11).clamp(1, 20);
+    let wrapped_status = wrap_lines(
+        &app.status_lines,
+        inner_w.saturating_sub(4),
+        max_status_rows,
+    );
+    let status_rows = wrapped_status.len().clamp(1, max_status_rows);
     // Box height: top border (1) + title (1) + badge (1) + blank (1)
     // + 2 buttons (2) + blank (1) + status lines + bottom border (1)
     let box_h = 8 + status_rows;
@@ -58,7 +63,17 @@ pub fn render_frame(app: &TuiApp, width: u16, height: u16) -> (String, LayoutHit
     );
 
     // Status badge
-    let (badge_style, badge) = if app.status.writable {
+    let (badge_style, badge) = if !app.config.write_policy.allows_writes() {
+        let mode = match app.config.write_policy {
+            crate::types::WritePolicy::ReadOnly => "READ-ONLY",
+            crate::types::WritePolicy::DryRun => "DRY-RUN",
+            crate::types::WritePolicy::Apply => "RW",
+        };
+        (
+            FG_YELLOW,
+            format!("{} • {} UEFI vars", mode, app.status.var_count),
+        )
+    } else if app.status.writable {
         (FG_GREEN, format!("RW • {} UEFI vars", app.status.var_count))
     } else if app.status.readable {
         (

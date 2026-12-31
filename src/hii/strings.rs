@@ -247,10 +247,12 @@ pub fn parse_string_package(pkg: &[u8], base_offset: usize) -> Result<StringTabl
                 current_id = current_id.saturating_add(skip);
             }
 
-            // SCSU compressed string blocks: skip gracefully while maintaining current_id
+            // SCSU compressed string blocks (UTS #6): decode into UTF-8 string
             SIBT_STRING_SCSU => {
-                pos = skip_nul_bytes(pkg, pos, base_offset)?;
+                let (text, next_pos) = read_scsu_nul(pkg, pos, base_offset)?;
+                strings.insert(current_id, text);
                 current_id = current_id.saturating_add(1);
+                pos = next_pos;
             }
 
             SIBT_STRING_SCSU_FONT => {
@@ -261,16 +263,20 @@ pub fn parse_string_package(pkg: &[u8], base_offset: usize) -> Result<StringTabl
                     });
                 }
                 pos += 1; // FontIdentifier
-                pos = skip_nul_bytes(pkg, pos, base_offset)?;
+                let (text, next_pos) = read_scsu_nul(pkg, pos, base_offset)?;
+                strings.insert(current_id, text);
                 current_id = current_id.saturating_add(1);
+                pos = next_pos;
             }
 
             SIBT_STRINGS_SCSU => {
                 let count = read_u16_le(pkg, pos, base_offset)?;
                 pos += 2;
                 for _ in 0..count {
-                    pos = skip_nul_bytes(pkg, pos, base_offset)?;
+                    let (text, next_pos) = read_scsu_nul(pkg, pos, base_offset)?;
+                    strings.insert(current_id, text);
                     current_id = current_id.saturating_add(1);
+                    pos = next_pos;
                 }
             }
 
@@ -285,8 +291,10 @@ pub fn parse_string_package(pkg: &[u8], base_offset: usize) -> Result<StringTabl
                 let count = read_u16_le(pkg, pos, base_offset)?;
                 pos += 2;
                 for _ in 0..count {
-                    pos = skip_nul_bytes(pkg, pos, base_offset)?;
+                    let (text, next_pos) = read_scsu_nul(pkg, pos, base_offset)?;
+                    strings.insert(current_id, text);
                     current_id = current_id.saturating_add(1);
+                    pos = next_pos;
                 }
             }
 
@@ -399,16 +407,191 @@ fn read_ucs2_nul(data: &[u8], start: usize, base_offset: usize) -> Result<(Strin
     })
 }
 
-fn skip_nul_bytes(data: &[u8], start: usize, base_offset: usize) -> Result<usize> {
+/// Clean-room UTS #6 SCSU (Standard Compression Scheme for Unicode) decoder
+/// for NUL-terminated `SIBT_STRING_SCSU` strings.
+fn read_scsu_nul(data: &[u8], start: usize, base_offset: usize) -> Result<(String, usize)> {
+    const STATIC_WINDOWS: [u32; 8] = [
+        0x0000, 0x0080, 0x0100, 0x0300, 0x2000, 0x2080, 0x2100, 0x3000,
+    ];
+    let mut dynamic_windows: [u32; 8] = [
+        0x0080, 0x00C0, 0x0400, 0x0600, 0x0900, 0x3040, 0x30A0, 0xFF00,
+    ];
+    let mut active_window: usize = 0;
+    let mut unicode_mode = false;
+    let mut out = String::new();
     let mut pos = start;
+
+    let decode_window_offset = |idx: u8, off: usize| -> Result<u32> {
+        let base = match idx {
+            0x01..=0x67 => u32::from(idx) * 0x80,
+            0x68..=0xA7 => u32::from(idx) * 0x80 + 0xAC00,
+            0xF9 => 0x00C0,
+            0xFA => 0x0250,
+            0xFB => 0x0370,
+            0xFC => 0x0530,
+            0xFD => 0x3040,
+            0xFE => 0x30A0,
+            0xFF => 0xFF60,
+            _ => {
+                return Err(SceError::HiiParse {
+                    offset: base_offset + off,
+                    message: format!("Reserved SCSU dynamic window index 0x{:02X}", idx),
+                });
+            }
+        };
+        Ok(base)
+    };
+
+    let push_scalar = |out: &mut String, cp: u32, off: usize| -> Result<()> {
+        let ch = char::from_u32(cp).ok_or_else(|| SceError::HiiParse {
+            offset: base_offset + off,
+            message: format!("Invalid Unicode code point U+{:04X} in SCSU string", cp),
+        })?;
+        out.push(ch);
+        Ok(())
+    };
+
     while pos < data.len() {
-        if data[pos] == 0 {
-            return Ok(pos + 1);
+        if !unicode_mode {
+            let b = data[pos];
+            pos += 1;
+            match b {
+                0x00 => return Ok((out, pos)),
+                0x01..=0x08 => {
+                    // SQn: quote single byte from static/dynamic window n
+                    let w = (b - 1) as usize;
+                    if pos >= data.len() {
+                        return Err(SceError::HiiParse {
+                            offset: base_offset + pos,
+                            message: "Truncated SCSU SQn tag".to_string(),
+                        });
+                    }
+                    let q = data[pos];
+                    pos += 1;
+                    let cp = if q < 0x80 {
+                        STATIC_WINDOWS[w] + u32::from(q)
+                    } else {
+                        dynamic_windows[w] + u32::from(q - 0x80)
+                    };
+                    push_scalar(&mut out, cp, pos)?;
+                }
+                0x09 | 0x0A | 0x0D | 0x20..=0x7F => {
+                    out.push(char::from(b));
+                }
+                0x0E => {
+                    // SQU: quote single 16-bit big-endian Unicode unit
+                    if pos + 2 > data.len() {
+                        return Err(SceError::HiiParse {
+                            offset: base_offset + pos,
+                            message: "Truncated SCSU SQU tag".to_string(),
+                        });
+                    }
+                    let u = u16::from_be_bytes([data[pos], data[pos + 1]]);
+                    pos += 2;
+                    push_scalar(&mut out, u32::from(u), pos)?;
+                }
+                0x0F => {
+                    // SCU: switch to Unicode mode
+                    unicode_mode = true;
+                }
+                0x10..=0x17 => {
+                    // SCn: select dynamic window n
+                    active_window = (b - 0x10) as usize;
+                }
+                0x18..=0x1F => {
+                    // SDn: define dynamic window n
+                    let w = (b - 0x18) as usize;
+                    if pos >= data.len() {
+                        return Err(SceError::HiiParse {
+                            offset: base_offset + pos,
+                            message: "Truncated SCSU SDn tag".to_string(),
+                        });
+                    }
+                    let idx = data[pos];
+                    pos += 1;
+                    dynamic_windows[w] = decode_window_offset(idx, pos)?;
+                    active_window = w;
+                }
+                0x80..=0xFF => {
+                    let cp = dynamic_windows[active_window] + u32::from(b - 0x80);
+                    push_scalar(&mut out, cp, pos)?;
+                }
+                other => {
+                    return Err(SceError::HiiParse {
+                        offset: base_offset + pos - 1,
+                        message: format!("Unsupported SCSU control byte 0x{:02X}", other),
+                    });
+                }
+            }
+        } else {
+            if pos >= data.len() {
+                break;
+            }
+            let hi = data[pos];
+            match hi {
+                0xE0..=0xE7 => {
+                    // UCn: switch to single-byte mode with window n
+                    active_window = (hi - 0xE0) as usize;
+                    unicode_mode = false;
+                    pos += 1;
+                }
+                0xE8..=0xEF => {
+                    // UDn: define dynamic window n and switch to single-byte mode
+                    let w = (hi - 0xE8) as usize;
+                    if pos + 1 >= data.len() {
+                        return Err(SceError::HiiParse {
+                            offset: base_offset + pos,
+                            message: "Truncated SCSU UDn tag".to_string(),
+                        });
+                    }
+                    let idx = data[pos + 1];
+                    pos += 2;
+                    dynamic_windows[w] = decode_window_offset(idx, pos)?;
+                    active_window = w;
+                    unicode_mode = false;
+                }
+                0xF0 => {
+                    // UQU: quote next 2 bytes as literal big-endian BMP code unit
+                    if pos + 3 > data.len() {
+                        return Err(SceError::HiiParse {
+                            offset: base_offset + pos,
+                            message: "Truncated SCSU UQU tag".to_string(),
+                        });
+                    }
+                    let u = u16::from_be_bytes([data[pos + 1], data[pos + 2]]);
+                    pos += 3;
+                    if u == 0 {
+                        return Ok((out, pos));
+                    }
+                    push_scalar(&mut out, u32::from(u), pos)?;
+                }
+                0xF1..=0xF2 => {
+                    return Err(SceError::HiiParse {
+                        offset: base_offset + pos,
+                        message: format!("Unsupported SCSU extended tag 0x{:02X}", hi),
+                    });
+                }
+                _ => {
+                    if pos + 2 > data.len() {
+                        return Err(SceError::HiiParse {
+                            offset: base_offset + pos,
+                            message: "Truncated UTF-16BE character in SCSU Unicode mode"
+                                .to_string(),
+                        });
+                    }
+                    let u = u16::from_be_bytes([data[pos], data[pos + 1]]);
+                    pos += 2;
+                    if u == 0 {
+                        return Ok((out, pos));
+                    }
+                    push_scalar(&mut out, u32::from(u), pos)?;
+                }
+            }
         }
-        pos += 1;
     }
+
     Err(SceError::HiiParse {
         offset: base_offset + start,
-        message: "Unterminated byte string in string package".to_string(),
+        message: "Unterminated SCSU string in string package".to_string(),
     })
 }

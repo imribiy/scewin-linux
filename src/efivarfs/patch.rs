@@ -19,7 +19,8 @@ pub struct VarPatch {
 pub fn apply_patches_to_var(var: &mut EfiVariable, patches: &[VarPatch]) -> Result<()> {
     let data_len = var.data.len();
 
-    // First pass: validate all patches before mutating anything.
+    // First pass: validate all patches and reject overlapping byte ranges before mutating anything.
+    let mut ranges: Vec<(usize, usize, &str)> = Vec::with_capacity(patches.len());
     for patch in patches {
         if patch.var_id != var.id {
             return Err(SceError::InvalidValue(format!(
@@ -46,6 +47,20 @@ pub fn apply_patches_to_var(var: &mut EfiVariable, patches: &[VarPatch]) -> Resu
                 width,
                 len: data_len,
             });
+        }
+
+        ranges.push((patch.offset, end, patch.label.as_str()));
+    }
+
+    ranges.sort_by_key(|&(start, end, _)| (start, end));
+    for pair in ranges.windows(2) {
+        let (s1, e1, l1) = pair[0];
+        let (s2, e2, l2) = pair[1];
+        if s2 < e1 {
+            return Err(SceError::InvalidValue(format!(
+                "Overlapping patches on '{}': '{}' [0x{:X}..0x{:X}) overlaps '{}' [0x{:X}..0x{:X})",
+                var.id, l1, s1, e1, l2, s2, e2
+            )));
         }
     }
 
