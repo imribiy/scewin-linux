@@ -1,0 +1,33 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Proprietary / copyrighted AMI binaries (NEVER commit these)
+*SCEWIN*
+*SCELNX*
+*AMISCE*
+*amifldrv*
+*amiscedrv*
+*.exe
+*.dll
+*.sys
+*.ko
+
+# User BIOS dumps, HII dumps, and NVRAM backups (machine-specific / sensitive)
+*.rom
+*.cap
+*.fd
+*.bin
+nvram.txt
+nvram_backup*
+*.nvram.bak
+backups/
+scewin-backups/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

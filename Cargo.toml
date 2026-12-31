@@ -1,0 +1,8 @@
+[package]
+name = "scewin-linux"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room native Linux implementation of the UEFI/BIOS NVRAM setup workflow with SCEWIN nvram.txt and CLI translation"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
