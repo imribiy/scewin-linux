@@ -8,7 +8,7 @@ A **clean-room, native Linux** implementation of the UEFI/BIOS NVRAM setup workf
 
 ## How to Use (Beginner Guide)
 
-1. **Download the latest release** from [Releases](https://github.com/imribiy/scewin-linux/releases/latest) (`scewin-linux-v0.1.0-linux-x86_64.tar.gz`).
+1. **Download the latest release** from [Releases](https://github.com/imribiy/scewin-linux/releases/latest) (`scewin-linux-v0.2.0-linux-x86_64.tar.gz`).
    - The `scewin-linux` binary is statically linked against musl with zero external Rust or shared-library runtime dependencies. The optional desktop launcher (`run-scewin.sh` / `SCEWIN-Linux.desktop`) uses Bash, a terminal emulator, and optionally `sudo`.
 2. **Extract the archive** and open the `scewin-app/` folder.
 3. **Double-click `SCEWIN-Linux.desktop`** (or run `./run-scewin.sh` in a terminal; pass `--readonly` to force read-only mode).
